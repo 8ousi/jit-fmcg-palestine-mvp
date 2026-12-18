@@ -5,7 +5,8 @@ import { apiError, HttpError, requireRole } from "@/lib/authorize";
 import { z } from "zod";
 
 const schema = z.object({
-  items: z.array(z.object({ productId: z.string().min(1), quantity: z.number().int().positive().max(999) })).min(1).max(100),
+  items: z.array(z.object({ productId: z.string().min(1), quantity: z.number().int().positive().max(999) })).min(1).max(100)
+    .refine((items) => new Set(items.map((item) => item.productId)).size === items.length, "DUPLICATE_PRODUCT"),
   redeemCashback: z.boolean().default(false),
   idempotencyKey: z.string().uuid(),
 });
@@ -19,35 +20,42 @@ export async function POST(req: Request) {
   try {
     const session = await requireRole(["RETAILER"]);
     const input = schema.parse(await req.json());
+    const store = await prisma.retailerStore.findUnique({ where: { ownerId: session.user.id } });
+    if (!store?.isActive) throw new HttpError(403, "RETAILER_STORE_INACTIVE");
+
     const existing = await prisma.order.findUnique({ where: { idempotencyKey: input.idempotencyKey }, include: { items: true } });
-    if (existing) return Response.json(existing);
+    if (existing) {
+      if (existing.retailerId !== store.id) throw new HttpError(409, "IDEMPOTENCY_KEY_CONFLICT");
+      return Response.json(existing);
+    }
 
     const result = await prisma.$transaction(async (tx) => {
-      const store = await tx.retailerStore.findUnique({ where: { ownerId: session.user.id } });
-      if (!store?.isActive) throw new HttpError(403, "RETAILER_STORE_INACTIVE");
+      const currentStore = await tx.retailerStore.findUnique({ where: { id: store.id } });
+      if (!currentStore?.isActive) throw new HttpError(403, "RETAILER_STORE_INACTIVE");
 
       const [today, lastOrder] = await Promise.all([
         tx.order.aggregate({
-          where: { retailerId: store.id, createdAt: { gte: startOfToday() } },
+          where: { retailerId: currentStore.id, createdAt: { gte: startOfToday() } },
           _count: true,
           _sum: { finalPayableCod: true },
         }),
-        tx.order.findFirst({ where: { retailerId: store.id }, orderBy: { createdAt: "desc" } }),
+        tx.order.findFirst({ where: { retailerId: currentStore.id }, orderBy: { createdAt: "desc" } }),
       ]);
-      if (today._count >= store.dailyOrderLimit) throw new HttpError(429, "DAILY_ORDER_LIMIT_REACHED");
-      if (lastOrder && Date.now() - lastOrder.createdAt.getTime() < store.orderCooldownMinutes * 60_000) {
+      if (today._count >= currentStore.dailyOrderLimit) throw new HttpError(429, "DAILY_ORDER_LIMIT_REACHED");
+      if (lastOrder && Date.now() - lastOrder.createdAt.getTime() < currentStore.orderCooldownMinutes * 60_000) {
         throw new HttpError(429, "ORDER_COOLDOWN_ACTIVE");
       }
 
-      const ids = [...new Set(input.items.map((item) => item.productId))];
+      const ids = input.items.map((item) => item.productId);
       const products = await tx.product.findMany({ where: { id: { in: ids }, isActive: true } });
       if (products.length !== ids.length) throw new HttpError(400, "INVALID_PRODUCT");
+      const productById = new Map(products.map((product) => [product.id, product]));
 
       let subtotal = D(0);
       let saved = D(0);
       let earned = D(0);
       const lines = input.items.map((item) => {
-        const product = products.find((candidate) => candidate.id === item.productId)!;
+        const product = productById.get(item.productId)!;
         const net = netPrice(product.wholesalePrice, product.discountPercentage);
         const quantity = D(item.quantity);
         subtotal = subtotal.add(net.mul(quantity));
@@ -67,15 +75,15 @@ export async function POST(req: Request) {
 
       subtotal = money(subtotal);
       saved = money(saved);
-      const redeemed = input.redeemCashback ? Prisma.Decimal.min(D(store.cashbackBalance), subtotal) : D(0);
+      const redeemed = input.redeemCashback ? Prisma.Decimal.min(D(currentStore.cashbackBalance), subtotal) : D(0);
       const finalPayable = money(subtotal.sub(redeemed));
       const projectedDailySpend = D(today._sum.finalPayableCod ?? 0).add(finalPayable);
-      if (projectedDailySpend.gt(store.maxDailySpend)) throw new HttpError(422, "DAILY_SPEND_LIMIT_EXCEEDED");
+      if (projectedDailySpend.gt(currentStore.maxDailySpend)) throw new HttpError(422, "DAILY_SPEND_LIMIT_EXCEEDED");
 
       const order = await tx.order.create({
         data: {
           idempotencyKey: input.idempotencyKey,
-          retailerId: store.id,
+          retailerId: currentStore.id,
           subtotalAmount: subtotal,
           totalDiscountSaved: saved,
           totalCashbackEarned: earned.toDecimalPlaces(4),
@@ -86,8 +94,8 @@ export async function POST(req: Request) {
         include: { items: true },
       });
       if (redeemed.gt(0)) {
-        await tx.retailerStore.update({ where: { id: store.id }, data: { cashbackBalance: { decrement: redeemed } } });
-        await tx.cashbackLedger.create({ data: { retailerId: store.id, orderId: order.id, type: "REDEEMED", amount: redeemed } });
+        await tx.retailerStore.update({ where: { id: currentStore.id }, data: { cashbackBalance: { decrement: redeemed } } });
+        await tx.cashbackLedger.create({ data: { retailerId: currentStore.id, orderId: order.id, type: "REDEEMED", amount: redeemed } });
       }
       return order;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
