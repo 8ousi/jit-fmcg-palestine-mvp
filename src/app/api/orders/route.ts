@@ -2,6 +2,7 @@ import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
 import { D, money, netPrice, pct } from "@/lib/money";
 import { apiError, HttpError, requireRole } from "@/lib/authorize";
+import { withSerializableRetry } from "@/lib/transaction-retry";
 import { z } from "zod";
 
 const schema = z.object({
@@ -13,7 +14,26 @@ const schema = z.object({
 
 function startOfToday() {
   const now = new Date();
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const dateParts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Hebron", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(now);
+  const part = (type: string) => dateParts.find((entry) => entry.type === type)?.value ?? "";
+  const localDay = `${part("year")}-${part("month")}-${part("day")}`;
+  // Midnight in Palestine can be UTC+2 or UTC+3 depending on daylight saving time.
+  // Find the UTC instant corresponding to the first minute of the local day.
+  const localDate = new Date(`${localDay}T00:00:00Z`);
+  for (let minutes = -180; minutes <= -120; minutes += 60) {
+    const candidate = new Date(localDate.getTime() + minutes * 60_000);
+    const local = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Hebron", hour: "2-digit", minute: "2-digit", hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(candidate);
+    const get = (type: string) => local.find((entry) => entry.type === type)?.value;
+    if (`${get("year")}-${get("month")}-${get("day")}` === localDay && get("hour") === "00" && get("minute") === "00") return candidate;
+  }
+  throw new Error("BUSINESS_TIMEZONE_MIDNIGHT_NOT_FOUND");
+}
+
+type OrderLine = { productId: string; quantity: number };
+function sameItems(stored: OrderLine[], requested: OrderLine[]): boolean {
+  if (stored.length !== requested.length) return false;
+  const quantities = new Map(stored.map((item) => [item.productId, item.quantity]));
+  return requested.every((item) => quantities.get(item.productId) === item.quantity);
 }
 
 export async function POST(req: Request) {
@@ -25,11 +45,11 @@ export async function POST(req: Request) {
 
     const existing = await prisma.order.findUnique({ where: { idempotencyKey: input.idempotencyKey }, include: { items: true } });
     if (existing) {
-      if (existing.retailerId !== store.id) throw new HttpError(409, "IDEMPOTENCY_KEY_CONFLICT");
+      if (existing.retailerId !== store.id || !sameItems(existing.items, input.items)) throw new HttpError(409, "IDEMPOTENCY_KEY_CONFLICT");
       return Response.json(existing);
     }
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await withSerializableRetry(() => prisma.$transaction(async (tx) => {
       const currentStore = await tx.retailerStore.findUnique({ where: { id: store.id } });
       if (!currentStore?.isActive) throw new HttpError(403, "RETAILER_STORE_INACTIVE");
 
@@ -98,7 +118,7 @@ export async function POST(req: Request) {
         await tx.cashbackLedger.create({ data: { retailerId: currentStore.id, orderId: order.id, type: "REDEEMED", amount: redeemed } });
       }
       return order;
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
 
     return Response.json(result, { status: 201 });
   } catch (error) {
